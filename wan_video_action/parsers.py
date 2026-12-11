@@ -72,6 +72,11 @@ def resolve_data_keys(args, stage="train"):
     else:
         keys = ["latents"]
 
+    if getattr(args, "projected_action_condition", False):
+        if (args.dataset_name != "robotwin" or args.action_type not in ("eef_abs", "state_pose")
+                or args.modes["action"] != "adaln" or args.action_dim != 14
+                or (args.height, args.width) != (240, 320)):
+            raise ValueError("Projected action condition needs RoboTwin 320x240, AdaLN and 14D eef_abs")
     if args.modes["action"] != "none":
         keys.append("action")
 
@@ -79,7 +84,7 @@ def resolve_data_keys(args, stage="train"):
         keys.extend(["prompt_emb", "negative_prompt_emb"])
 
     stage2_enabled = float(getattr(args, "stage2_loss_weight", 0.0) or 0.0) > 0
-    if stage == "train" and stage2_enabled:
+    if stage == "train" and stage2_enabled and not getattr(args, "stage2_reward_path", None):
         keys.append("stage2_eef")
 
     args.data_keys = keys
@@ -137,6 +142,8 @@ def add_action_config(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("action")
     group.add_argument("--action_type", type=str, choices=["joint_abs", "eef_abs", "joint_delta", "eef_delta", "state_joint", "state_pose", "action_joint", "action_pose"], default="eef_delta", help='[KEY] Action/state representation: joint/eef x abs/delta, with state_* and action_* aliases.')
     group.add_argument("--action_stat_path", type=str, default=None, help="[OPTIONAL] Path to robot normalization stats (stat.json).")
+    group.add_argument("--projected_action_condition", action="store_true",
+                       help="Add spatial conditioning from the projected RoboTwin end-effector trajectory.")
     group.add_argument("--action_dim", type=int, default=14, help="[OPTIONAL] Action dimension.")
     return parser
 
@@ -184,6 +191,7 @@ def add_gradient_config(parser: argparse.ArgumentParser):
     group.add_argument("--use_gradient_checkpointing_offload", action="store_true", default=False, help="[KEY] Whether to offload gradient checkpointing to CPU memory.")
     group.add_argument("--gradient_accumulation_steps", type=int, default=1, help="[TUNABLE] Gradient accumulation steps.")
     group.add_argument("--fsdp_sync_each_batch", type=int, choices=[0, 1], default=1, help="Synchronize every microbatch (1) or only each optimizer update (0; uses more memory).")
+    group.add_argument("--sampling_plan", help="Optional training window pools and per-epoch draw counts.")
     group.add_argument("--fused_adamw", action="store_true", help="Use the CUDA fused AdamW implementation.")
     group.add_argument("--max_grad_norm", type=float, default=0.5, help="[OPTIONAL] Maximum gradient norm for clipping. (default: 0.5)")
     return parser
@@ -192,7 +200,8 @@ def add_gradient_config(parser: argparse.ArgumentParser):
 def add_stage2_config(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("stage2")
     group.add_argument("--stage2_teacher_path", type=str, default=None, help="Frozen PEFM Teacher bundle.")
-    group.add_argument("--stage2_loss_weight", type=float, default=0.0, help="Base weight for Stage-2 prior KL.")
+    group.add_argument("--stage2_reward_path", type=str, default=None, help="Frozen latent reward bundle for paired event MSE.")
+    group.add_argument("--stage2_loss_weight", type=float, default=0.0, help="Weight for paired event MSE or legacy prior KL.")
     group.add_argument(
         "--stage2_weight_schedule", type=str, default="constant",
         choices=["constant", "one_minus_sigma"],
@@ -213,6 +222,12 @@ def add_infer_config(parser: argparse.ArgumentParser):
     group = parser.add_argument_group("infer")
     group.add_argument("--ckpt_path", type=str, default=None, help="[OPTIONAL] Path to model checkpoint (.safetensors) used for inference.")
     group.add_argument("--cfg_scale", type=float, default=5.0, help="[OPTIONAL] CFG scale for generation.")
+    group.add_argument("--joint_readout_path")
+    group.add_argument("--joint_target_root")
+    group.add_argument("--joint_guidance_strength", type=float, default=0.0,
+                       help="Maximum guidance RMS as a fraction of each future group's flow update")
+    group.add_argument("--joint_guidance_start", type=int, default=25,
+                       help="Number of denoising rounds completed before turning on joint guidance")
     group.add_argument("--num_inference_steps", type=int, default=50, help="[OPTIONAL] Number of inference steps.")
     group.add_argument("--negative_prompt", type=str, default="The video is not of a high quality, it has a low resolution. Watermark present in each frame. The background is solid. Strange body and strange trajectory. Distortion", help="[OPTIONAL] Negative prompt for generation.")
     group.add_argument("--negative_prompt_emb", type=str, default=None, help="[OPTIONAL] Path to the pre-extracted negative prompt embedding.")

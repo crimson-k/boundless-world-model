@@ -1,7 +1,9 @@
+import hashlib
 import json
 import os
 import shutil
 from contextlib import contextmanager
+from pathlib import Path
 
 from diffsynth.diffusion.runner import ModelLogger as DiffSynthModelLogger
 
@@ -19,6 +21,24 @@ class TrainingLogger:
         accelerator.wait_for_everyone()
         metric_log_path = self.metric_log_path if accelerator.is_main_process else os.devnull
         self.metric_log_file = open(metric_log_path, "a", encoding="utf-8")
+
+        self._publish_live_run("running")
+
+    def _publish_live_run(self, status):
+        if not self.accelerator.is_main_process:
+            return
+        run_path = Path(self.output_path).resolve()
+        registry = Path(__file__).resolve().parents[1] / "outputs" / "training" / ".live_runs"
+        registry.mkdir(parents=True, exist_ok=True)
+        key = hashlib.sha256(str(run_path).encode()).hexdigest()[:20]
+        target = registry / f"{key}.json"
+        temporary = target.with_suffix(".partial")
+        temporary.write_text(json.dumps({
+            "path": str(run_path), "name": self.run_name,
+            "max_steps": self.args.max_train_steps, "status": status,
+        }) + "\n", encoding="utf-8")
+        temporary.replace(target)
+
 
     @property
     def run_name(self):
@@ -76,14 +96,16 @@ class TrainingLogger:
     def update_progress_bar(self, progress_bar, postfix):
         progress_bar.set_postfix(postfix)
 
-    def close(self):
+    def close(self, status="complete"):
         self.metric_log_file.close()
+        self._publish_live_run(status)
         if self.tracker_names:
             self.accelerator.end_training()
 
 
 class ModelLogger(DiffSynthModelLogger):
-    def __init__(self, output_path, remove_prefix_in_ckpt=None, state_dict_converter=lambda x: x):
+    def __init__(self, output_path, remove_prefix_in_ckpt=None, state_dict_converter=lambda x: x,
+                 weights_only_step=None):
         super().__init__(
             output_path,
             remove_prefix_in_ckpt=remove_prefix_in_ckpt,
@@ -92,6 +114,7 @@ class ModelLogger(DiffSynthModelLogger):
         self.epoch_id = 0
         self.batch_in_epoch = 0
         self._saved_state_steps = set()
+        self.weights_only_step = weights_only_step
 
     @property
     def state_dir(self):
@@ -141,6 +164,19 @@ class ModelLogger(DiffSynthModelLogger):
         if os.path.exists(self.state_dir) or os.path.exists(self.state_metadata_path):
             raise FileExistsError(f"Refusing to overwrite existing training state: {self.state_dir}")
 
+        if self.num_steps == self.weights_only_step:
+            name = f"step-{self.num_steps}.safetensors"
+            path = os.path.join(self.output_path, name)
+            if os.path.exists(path):
+                raise FileExistsError(f"Refusing to overwrite existing model checkpoint: {path}")
+            pending = f"step-{self.num_steps}.pending.safetensors"
+            with self.fsdp_state_dict_type(accelerator, "FULL_STATE_DICT", offload_to_cpu=True):
+                self.save_model(accelerator, model, pending)
+            if accelerator.is_main_process:
+                os.rename(os.path.join(self.output_path, pending), path)
+            accelerator.wait_for_everyone()
+            self._saved_state_steps.add(self.num_steps)
+            return path
         if getattr(accelerator.state, "fsdp_plugin", None) is not None:
             return self.save_training_state(accelerator, sharded=True)
         else:

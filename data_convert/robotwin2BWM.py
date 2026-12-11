@@ -73,36 +73,47 @@ def quaternion_wxyz_to_euler_xyz(quaternion: np.ndarray) -> np.ndarray:
     return np.stack([roll, pitch, yaw], axis=-1)
 
 
-def read_eef_state(hdf5_path: Path) -> np.ndarray:
-    """Return [left xyz/rpy/gripper, right xyz/rpy/gripper] with shape (T, 14)."""
-    arms = []
+def read_eef_telemetry(hdf5_path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Read native RoboTwin wrist XYZ/WXYZ and commanded gripper values.
+
+    RoboTwin has already applied the end-effector frame convention in HDF5.
+    Keep those quaternions unchanged for reward annotations. The HDF5 gripper
+    fields describe setpoints; physically measured aperture is separate.
+    """
+    poses = []
+    commands = []
     with h5py.File(hdf5_path, "r") as handle:
         expected_length = int(handle["joint_action/vector"].shape[0])
         for arm in ("left", "right"):
-            endpose = np.asarray(
-                handle[f"endpose/{arm}_endpose"],
-                dtype=np.float64,
-            )
-            gripper = np.asarray(
-                handle[f"endpose/{arm}_gripper"],
-                dtype=np.float64,
-            ).reshape(-1, 1)
-            if endpose.shape != (expected_length, 7):
+            pose = np.asarray(handle[f"endpose/{arm}_endpose"], dtype=np.float64)
+            command = np.asarray(handle[f"endpose/{arm}_gripper"], dtype=np.float64).reshape(-1)
+            if pose.shape != (expected_length, 7):
                 raise ValueError(
                     f"{hdf5_path}: expected endpose/{arm}_endpose shape "
-                    f"({expected_length}, 7), got {endpose.shape}"
+                    f"({expected_length}, 7), got {pose.shape}"
                 )
-            if gripper.shape != (expected_length, 1):
+            if command.shape != (expected_length,):
                 raise ValueError(
                     f"{hdf5_path}: expected endpose/{arm}_gripper shape "
-                    f"({expected_length}, 1), got {gripper.shape}"
+                    f"({expected_length},), got {command.shape}"
                 )
-            euler = quaternion_wxyz_to_euler_xyz(endpose[:, 3:7])
-            arms.append(np.concatenate([endpose[:, :3], euler, gripper], axis=1))
+            if not np.isfinite(pose).all() or not np.isfinite(command).all():
+                raise ValueError(f"{hdf5_path}: non-finite end-effector telemetry for {arm}")
+            poses.append(pose)
+            commands.append(command)
+    return np.stack(poses, axis=1), np.stack(commands, axis=1)
 
-    state = np.concatenate(arms, axis=1).astype(np.float32)
-    if state.shape != (expected_length, STATE_DIM) or not np.isfinite(state).all():
-        raise ValueError(f"{hdf5_path}: invalid converted EEF state shape/content")
+
+def read_eef_state(hdf5_path: Path) -> np.ndarray:
+    """Return [left xyz/rpy/command, right xyz/rpy/command] with shape (T, 14)."""
+    wrist, command = read_eef_telemetry(hdf5_path)
+    euler = quaternion_wxyz_to_euler_xyz(wrist[..., 3:].reshape(-1, 4))
+    state = np.concatenate(
+        (wrist[..., :3], euler.reshape(wrist.shape[0], 2, 3), command[..., None]),
+        axis=-1,
+    ).reshape(-1, STATE_DIM).astype(np.float32)
+    if not np.isfinite(state).all():
+        raise ValueError(f"{hdf5_path}: invalid converted EEF state content")
     return state
 
 

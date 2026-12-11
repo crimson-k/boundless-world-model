@@ -83,3 +83,24 @@ class WanVideoActionEncoder(torch.nn.Module):
             - adaln模式: (B, dim)，单个全局嵌入
         """
 ```
+
+## RoboTwin 末端轨迹空间条件
+
+训练和推理通过 `--projected_action_condition` 开启，也可以在 YAML 的
+`action` 段设置 `projected_action_condition: true`。用 `scripts/train_stage2.sh`
+时可设置 `BWM_PROJECTED_ACTION_CONDITION=1`。默认关闭。
+
+该选项使用 320×240 固定头相机、14 维绝对末端位姿 `eef_abs` 与 AdaLN 动作条件。
+数据读取器在动作归一化之前，从左右末端各取三个世界坐标，通过官方 D435 相机的
+世界到相机外参和像素内参投影。随窗口一起切片的是原动作的 14 个归一化分量和
+左右末端各两个像素坐标。画外或在相机背后的末端生成零热图。
+
+VAE 首帧单独成组，其余每四帧成一组。每组将四帧的左右末端画成八张高斯热图，
+首帧位置重复填满首组。热图直接在 DiT 的 8×10 patch 网格上计算。零初始化的
+`Linear(8, D, bias=False)` 把每个 patch 的八个值投到 DiT 隐藏维度，作为残差加到
+第一个 DiT block 前的视频 token。原有动作 cross-attention 和 AdaLN 继续运行。
+开启时训练入口将 `action_encoder` 纳入优化，新增参数随检查点保存。
+
+推理从给定动作轨迹计算像素坐标，每个 chunk 计算一次热图和残差，各个去噪步复用。
+输入只需既有动作条件和固定相机标定。开启推理开关需要带空间投影参数的检查点，
+使用同一个检查点关闭开关可以做消融。

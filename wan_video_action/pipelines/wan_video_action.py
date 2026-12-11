@@ -9,6 +9,7 @@ from diffsynth.core.device.npu_compatible_device import get_device_type
 from diffsynth.core import ModelConfig, load_state_dict
 from diffsynth.models.wan_video_dit import sinusoidal_embedding_1d
 
+from ..models.projected_action import gripper_heatmaps
 from ..models.wan_video_action_encoder import WanVideoActionEncoder
 
 
@@ -25,6 +26,7 @@ class WanVideoActionPipeline(WanVideoPipeline):
         ckpt_path: Optional[str] = None,
         action_dim: int = 14,
         action_mode: str = "adaln",
+        projected_action_condition: bool = False,
     ):
         pipe = super().from_pretrained(
             torch_dtype=torch_dtype,
@@ -35,6 +37,8 @@ class WanVideoActionPipeline(WanVideoPipeline):
             vram_limit=vram_limit,
         )
         pipe.__class__ = cls
+        if pipe.vae is not None:
+            pipe.height_division_factor = pipe.width_division_factor = pipe.vae.upsampling_factor
         pipe.dit.use_text_embedding = False
         pipe.dit.has_text_input = True
         pipe.dit.has_image_input = False
@@ -43,7 +47,10 @@ class WanVideoActionPipeline(WanVideoPipeline):
         pipe.action_encoder = WanVideoActionEncoder(
             action_dim=int(action_dim),
             dim=pipe.dit.dim,
+            projected_action_condition=projected_action_condition,
         )
+        pipe.projected_action_condition = projected_action_condition
+        pipe.action_dim = int(action_dim)
         pipe.action_encoder = pipe.action_encoder.to(dtype=pipe.torch_dtype, device=pipe.device)
         pipe.action_encoder.eval()
         pipe.action_injection_mode = action_mode
@@ -83,6 +90,9 @@ class WanVideoActionPipeline(WanVideoPipeline):
         tile_stride: tuple[int, int] = (15, 26),
         progress_bar_cmd=tqdm,
         output_type: str = "quantized",
+        joint_targets: Optional[dict] = None,
+        joint_guidance_strength: float = 0.0,
+        joint_guidance_start: int = 25,
         **_: dict,
     ):
         self.scheduler.set_timesteps(num_inference_steps, denoising_strength=denoising_strength, shift=sigma_shift)
@@ -129,11 +139,18 @@ class WanVideoActionPipeline(WanVideoPipeline):
                 use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
             )
             noise_pred = noise_pred_posi
-            inputs_shared["latents"] = self.scheduler.step(
-                noise_pred,
-                self.scheduler.timesteps[progress_id],
-                inputs_shared["latents"],
+            current_latents = inputs_shared["latents"]
+            next_latents = self.scheduler.step(
+                noise_pred, self.scheduler.timesteps[progress_id], current_latents,
             )
+            if joint_guidance_strength and progress_id >= joint_guidance_start:
+                from ..joint_supervision import guide_joint_step
+                sigma = float(self.scheduler.sigmas[progress_id])
+                next_latents = guide_joint_step(
+                    self.joint_readout, joint_targets, current_latents, next_latents,
+                    noise_pred, sigma, history_t, joint_guidance_strength,
+                )
+            inputs_shared["latents"] = next_latents
 
         if history_t > 0:
             inputs_shared["latents"][:, :, :history_t] = history_condition_latents[:, :, :history_t]
@@ -175,6 +192,7 @@ def model_fn_wan_video_action(
     context: torch.Tensor = None,
     action_emb: Optional[torch.Tensor] = None,
     action_mod_emb: Optional[torch.Tensor] = None,
+    projected_action_emb: Optional[torch.Tensor] = None,
     clip_feature: Optional[torch.Tensor] = None,
     y: Optional[torch.Tensor] = None,
     fuse_vae_embedding_in_latents: bool = False,
@@ -184,6 +202,15 @@ def model_fn_wan_video_action(
     return_hidden_block: Optional[int] = None,
     **kwargs,
 ):
+    # Keep all native VAE cells when a spatial edge is shorter than a DiT patch.
+    original_h, original_w = latents.shape[-2:]
+    patch_h, patch_w = dit.patch_size[-2:]
+    pad_h, pad_w = -original_h % patch_h, -original_w % patch_w
+    if pad_h or pad_w:
+        padding = (0, pad_w, 0, pad_h, 0, 0)
+        latents = torch.nn.functional.pad(latents, padding, mode="replicate")
+        if y is not None:
+            y = torch.nn.functional.pad(y, padding, mode="replicate")
     if dit.seperated_timestep and fuse_vae_embedding_in_latents:
         condition_t = 1 if fused_condition_latent_frames is None else int(fused_condition_latent_frames)
         condition_t = max(0, min(condition_t, latents.shape[2]))
@@ -237,10 +264,13 @@ def model_fn_wan_video_action(
         else:
             context = torch.cat([clip_embdding, context], dim=1)
 
-    x = dit.patchify(x) # (1,48,21,30,40) -> Conv3D，空间每2×2组成一个patch -> (1,3072,21,15,20) -> flatten -> (1,6300,3072)
+    # 320x240 latent [B,48,T,15,20] is padded to 16 rows, giving an 8x10 DiT patch grid.
+    x = dit.patchify(x)
     f, h, w = x.shape[2:]
 
     x = rearrange(x, 'b c f h w -> b (f h w) c').contiguous()
+    if projected_action_emb is not None:
+        x = x + projected_action_emb
 
     freqs = torch.cat([
         dit.freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
@@ -281,6 +311,9 @@ def model_fn_wan_video_action(
     velocity = dit.head(x, t)
     velocity = dit.unpatchify(velocity, (f, h, w)) #  (1,6300,3072) → (1,6300,192) → (1,48,21,30,40)
 
+    if pad_h or pad_w:
+        velocity = velocity[..., :original_h, :original_w]
+
     if return_hidden_block is None:
         return velocity
     return {
@@ -320,6 +353,11 @@ def load_checkpoint_weights(pipe, ckpt_path: str):
         f"(missing={len(dit_result.missing_keys)}, unexpected={len(dit_result.unexpected_keys)})"
     )
 
+    projection_key = "spatial_projection.weight"
+    if pipe.projected_action_condition and projection_key not in action_state:
+        raise ValueError("--projected_action_condition needs a checkpoint trained with spatial projection")
+    if not pipe.projected_action_condition:
+        action_state.pop(projection_key, None)
     action_result = action_encoder.load_state_dict(action_state, strict=False)
     print(
         f"  - Loaded action_encoder keys: {len(action_state)} "
@@ -357,12 +395,12 @@ class WanVideoUnit_NoiseInitializer(PipelineUnit):
 class WanVideoUnit_ActionEmbedder(PipelineUnit):
     def __init__(self):
         super().__init__(
-            input_params=("action", "num_frames"),
-            output_params=("action_emb", "action_mod_emb"),
+            input_params=("action", "num_frames", "height", "width"),
+            output_params=("action_emb", "action_mod_emb", "projected_action_emb"),
             onload_model_names=("action_encoder",)
         )
 
-    def process(self, pipe, action=None, num_frames=None):
+    def process(self, pipe, action=None, num_frames=None, height=None, width=None):
         if action is None:
             return {}
 
@@ -379,8 +417,22 @@ class WanVideoUnit_ActionEmbedder(PipelineUnit):
                 f"Action sequence too short for latent groups: action_frames={current_action_frames}, "
                 f"required={target_action_frames}, target_groups={target_groups}"
             )
-        action_emb, action_mod_emb = pipe.action_encoder(action)
-        return {"action_emb": action_emb, "action_mod_emb": action_mod_emb}
+        if not getattr(pipe, "projected_action_condition", False):
+            action_emb, action_mod_emb = pipe.action_encoder(action)
+            return {"action_emb": action_emb, "action_mod_emb": action_mod_emb}
+
+        if (height, width) != (240, 320) or action.shape[-1] != pipe.action_dim + 4:
+            raise ValueError("Expected 320x240 video and actions with four projected gripper coordinates")
+        patch_h, patch_w = pipe.dit.patch_size[-2:]
+        stride_h = pipe.vae.upsampling_factor * patch_h
+        stride_w = pipe.vae.upsampling_factor * patch_w
+        heatmaps = gripper_heatmaps(action[..., pipe.action_dim:],
+                                   (height + stride_h - 1) // stride_h,
+                                   (width + stride_w - 1) // stride_w, stride_h, stride_w)
+        action_emb, action_mod_emb, spatial_emb = pipe.action_encoder(
+            action[..., :pipe.action_dim], heatmaps.to(action.dtype))
+        return {"action_emb": action_emb, "action_mod_emb": action_mod_emb,
+                "projected_action_emb": spatial_emb}
 
 
 class WanVideoUnit_InputVideoEmbedder(PipelineUnit):
@@ -514,7 +566,7 @@ class WanVideoUnit_ImageEmbedderFused(PipelineUnit):
         if not getattr(pipe.dit, "fuse_vae_embedding_in_latents", False):
             return {}
 
-        if precomputed_latents is not None:
+        if precomputed_latents is not None or precomputed_history_latents is not None:
             target_history = max(1, (int(num_history_frames) - 1) // 4 + 1)
             if precomputed_history_latents is None:
                 z = input_latents[:, :, :target_history].clone()

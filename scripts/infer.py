@@ -13,6 +13,7 @@ import torch
 
 from diffsynth.core import ModelConfig
 from wan_video_action.data import build_infer_dataset
+from wan_video_action.joint_supervision import guidance_reader, select_joint_targets
 from wan_video_action.parsers import add_general_config, merge_yaml_and_args, prepare_model_config, resolve_data_keys
 from wan_video_action.pipelines.wan_video_action import WanVideoActionPipeline
 from wan_video_action.utils import align_num_frames, resolve_model_path, save_video
@@ -105,6 +106,13 @@ def _run_autoregressive(
         )
 
         seed = None if args.seed is None else int(args.seed) + chunk_idx
+        joint_targets = None
+        if args.joint_guidance_strength:
+            episode = sample["episode_index"]
+            joint_targets = select_joint_targets(
+                args.joint_target_root, sample["task"], episode,
+                range(future_start, future_start + current_future),
+            )
         chunk_video = pipe(
             input_video=chunk_input_video,
             action=chunk_action,
@@ -118,6 +126,9 @@ def _run_autoregressive(
             cfg_scale=float(args.cfg_scale),
             num_inference_steps=int(args.num_inference_steps),
             progress_bar_cmd=lambda iterable, *args, **kwargs: iterable,
+            joint_targets=joint_targets,
+            joint_guidance_strength=args.joint_guidance_strength,
+            joint_guidance_start=args.joint_guidance_start,
             output_type="floatpoint",
         )
 
@@ -160,9 +171,13 @@ def build_pipeline(args, model_config):
         ckpt_path=args.ckpt_path,
         action_dim=args.action_dim,
         action_mode=args.modes["action"],
+        projected_action_condition=args.projected_action_condition,
     )
     pipe.use_gradient_checkpointing = False
     pipe.use_gradient_checkpointing_offload = False
+    reader = guidance_reader(args, device)
+    if reader is not None:
+        object.__setattr__(pipe, "joint_readout", reader)
     pipe.eval()
     return pipe
 
@@ -219,6 +234,7 @@ def main():
     print("[resolved_config] time_division_factor:", args.time_division_factor)
     print("[resolved_config] time_division_remainder:", args.time_division_remainder)
     print("[resolved_config] action_type:", args.action_type)
+    print("[resolved_config] projected_action_condition:", args.projected_action_condition)
     print("[resolved_config] cfg_scale:", args.cfg_scale)
     print("[resolved_config] num_inference_steps:", args.num_inference_steps)
     print("[resolved_config] fps:", args.fps)

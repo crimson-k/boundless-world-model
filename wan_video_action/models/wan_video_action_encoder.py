@@ -7,6 +7,7 @@ class WanVideoActionEncoder(nn.Module):
         self,
         action_dim: int = 14,
         dim: int = 1536,
+        projected_action_condition: bool = False,
     ):
         super().__init__()
         self.action_dim = action_dim
@@ -27,12 +28,20 @@ class WanVideoActionEncoder(nn.Module):
             nn.Linear(4 * dim, dim),
         )
 
-    def forward(self, action):
+        self.spatial_projection = None
+        if projected_action_condition:
+            self.spatial_projection = nn.Linear(8, dim, bias=False)
+            nn.init.zeros_(self.spatial_projection.weight)
+
+    def forward(self, action, spatial_heatmaps=None):
         action_context_emb = self.action_mlp1(action)
         grouped_action = torch.cat([action[:, 0:1].repeat(1, 3, 1), action], dim=1)
         grouped_action = grouped_action.reshape(action.shape[0], (action.shape[1] + 3) // 4, action.shape[2] * 4)
         action_mod_emb = self.action_mlp2(grouped_action)
-        return action_context_emb, action_mod_emb
+        if spatial_heatmaps is None:
+            return action_context_emb, action_mod_emb
+        spatial_emb = self.spatial_projection(spatial_heatmaps).flatten(1, 3)
+        return action_context_emb, action_mod_emb, spatial_emb
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         incompatible_keys = super().load_state_dict(state_dict, strict=False, assign=assign)

@@ -523,8 +523,10 @@ class LoadCobotAction(DataProcessingOperator):
         align_num_frames=True,
         time_division_factor=4,
         time_division_remainder=1,
+        projected_action_condition=False,
     ):
         self.num_frames = num_frames
+        self.projected_action_condition = projected_action_condition
         self.align_num_frames = bool(align_num_frames)
         self.time_division_factor = time_division_factor
         self.time_division_remainder = time_division_remainder
@@ -681,8 +683,13 @@ class LoadCobotAction(DataProcessingOperator):
                 f"Unexpected action width {arr.shape[1]} for action type {self.action_type} in {parquet_path}"
             )
         min_vals, max_vals = self._get_min_max()
-        arr = self._normalize_bound(arr, min_vals, max_vals)
-        return arr[None, ...]
+        normalized = self._normalize_bound(arr, min_vals, max_vals)
+        if self.projected_action_condition:
+            from wan_video_action.models.projected_action import project_grippers
+
+            # Appended coordinates follow the same temporal slicing and padding as the action.
+            normalized = np.concatenate((normalized, project_grippers(arr)), axis=-1)
+        return normalized[None, ...]
 
 
 class LoadRawEEF(LoadCobotAction):

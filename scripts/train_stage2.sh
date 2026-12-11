@@ -59,13 +59,22 @@ run_evaluator() {
 
 run_bwm() {
   echo "[Stage 2] train Wan DiT; recovered clean latents enter the frozen evaluator"
-  test -f "${TEACHER_BUNDLE}"
+  local evaluator_args=(--stage2_teacher_path "${TEACHER_BUNDLE}")
+  if [ -n "${BWM_REWARD_BUNDLE:-}" ]; then
+    test -f "${BWM_REWARD_BUNDLE}"
+    evaluator_args=(--stage2_reward_path "${BWM_REWARD_BUNDLE}")
+  else
+    test -f "${TEACHER_BUNDLE}"
+  fi
   local resume_args=()
   if [ -n "${BWM_RESUME_FROM}" ]; then
     test -d "${BWM_RESUME_FROM}"
     resume_args=(--resume_from "${BWM_RESUME_FROM}")
   fi
-  local performance_args=(--fsdp_sync_each_batch "${BWM_FSDP_SYNC_EACH_BATCH}")
+  local performance_args=(--fsdp_sync_each_batch "${BWM_FSDP_SYNC_EACH_BATCH}" --self_forcing_steps "${BWM_SELF_FORCING_STEPS:-0}")
+  if [ "${BWM_PROJECTED_ACTION_CONDITION:-0}" = "1" ]; then
+    performance_args+=(--projected_action_condition)
+  fi
   if [ "${BWM_FUSED_ADAMW}" = "1" ]; then
     performance_args+=(--fused_adamw)
   fi
@@ -92,7 +101,7 @@ run_bwm() {
     --val_dataset_metadata_path "${VALID_METADATA_PATH:-${DATASET_DIR}/metadata_test.jsonl}" \
     --action_stat_path "${ACTION_STAT_PATH:-${DATASET_DIR}/stat.json}" \
     --trainable dit \
-    --stage2_teacher_path "${TEACHER_BUNDLE}" \
+    "${evaluator_args[@]}" \
     --stage2_loss_weight "${STAGE2_LOSS_WEIGHT}" \
     --stage2_weight_schedule "${STAGE2_WEIGHT_SCHEDULE}" \
     --learning_rate "${BWM_LEARNING_RATE}" \

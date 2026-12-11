@@ -1,4 +1,6 @@
 import datetime
+import json
+import hashlib
 import os
 import random
 import time
@@ -12,6 +14,33 @@ from diffsynth.diffusion.runner import initialize_deepspeed_gradient_checkpointi
 from tqdm import tqdm
 
 from wan_video_action.logger import TrainingLogger
+
+
+class WindowSampler(torch.utils.data.Sampler):
+    """Shuffle each pool before drawing from it again, then mix the pools."""
+    def __init__(self, groups, seed):
+        self.groups = groups
+        self.seed = seed
+        self.epoch = 0
+
+    def __len__(self):
+        return sum(group["draws"] for group in self.groups)
+
+    def __iter__(self):
+        rng = random.Random(self.seed + self.epoch)
+        selected = []
+        for group in self.groups:
+            pool = list(group["indices"])
+            remaining = group["draws"]
+            if remaining and not pool:
+                raise ValueError("Cannot draw windows from an empty pool")
+            while remaining:
+                rng.shuffle(pool)
+                count = min(remaining, len(pool))
+                selected.extend(pool[:count])
+                remaining -= count
+        rng.shuffle(selected)
+        return iter(selected)
 
 
 def launch_training_task(
@@ -49,7 +78,14 @@ def launch_training_task(
     if args.dataset_num_workers > 0:
         dataloader_kwargs["persistent_workers"] = True
         dataloader_kwargs["prefetch_factor"] = 1
-    train_dataloader = torch.utils.data.DataLoader(train_dataset, **dataloader_kwargs)
+    train_sampler = None
+    if getattr(args, "sampling_plan", None):
+        plan = json.loads(Path(args.sampling_plan).read_text())
+        digest = hashlib.sha256(Path(args.dataset_metadata_path).read_bytes()).hexdigest()
+        if plan["metadata_sha256"] != digest:
+            raise ValueError("Sampling plan and training metadata do not match")
+        train_sampler = WindowSampler(plan["groups"], args.seed)
+    train_dataloader = torch.utils.data.DataLoader(train_dataset, sampler=train_sampler, **dataloader_kwargs)
     val_dataloader = None
     if val_dataset is not None:
         val_dataloader = torch.utils.data.DataLoader(val_dataset, **dataloader_kwargs)
@@ -119,6 +155,8 @@ def launch_training_task(
         optimizer.zero_grad()
         epoch_label = (epoch_id + 1) * args.dataset_repeat - 1
 
+        if train_sampler is not None:
+            train_sampler.epoch = epoch_id
         epoch_dataloader = skip_first_batches(train_dataloader, skip_batches) if skip_batches else train_dataloader
         progress_bar = tqdm(epoch_dataloader, disable=not accelerator.is_local_main_process)
         for local_batch_idx, data in enumerate(progress_bar):
@@ -131,18 +169,17 @@ def launch_training_task(
                 if resume_rng_state["cuda"] is not None:
                     torch.cuda.set_rng_state_all(resume_rng_state["cuda"])
                 resume_rng_restored = True
+            if getattr(args, "one_pass_reuse_updates", 0):
+                accelerator.unwrap_model(model).history_weight_step = model_logger.num_steps
             with accelerator.accumulate(model):
                 if getattr(train_dataset, "load_from_cache", False):
                     loss = model({}, inputs=data)
                 else:
                     loss = model(data)
-                loss_item = loss.detach().float().item()
-                train_loss += loss_item
+                train_loss = train_loss + loss.detach().float()
                 loss_count += 1
                 for name, value in accelerator.unwrap_model(model).loss_metrics().items():
-                    loss_metric_totals[name] = loss_metric_totals.get(name, 0.0) + float(
-                        value.detach().float().mean()
-                    )
+                    loss_metric_totals[name] = loss_metric_totals.get(name, 0.0) + value.detach().float().mean()
                 accelerator.backward(loss)
 
                 if accelerator.sync_gradients:
@@ -156,10 +193,9 @@ def launch_training_task(
                     step_time = now - last_step_time
                     last_step_time = now
 
-                    avg_loss = train_loss / loss_count
-                    averaged_loss_metrics = {
-                        name: value / loss_count for name, value in loss_metric_totals.items()
-                    }
+                    averages = (torch.stack((train_loss, *loss_metric_totals.values())) / loss_count).tolist()
+                    avg_loss, *metric_averages = averages
+                    averaged_loss_metrics = dict(zip(loss_metric_totals, metric_averages))
                     model_logger.on_step_end(
                         accelerator,
                         model,
@@ -179,8 +215,20 @@ def launch_training_task(
                         "loss": avg_loss,
                         "lr": learning_rate,
                         "grad_norm": grad_norm,
+                        "step_time_seconds": step_time,
                         **averaged_loss_metrics,
                     }
+                    if getattr(args, "one_pass_reuse_updates", 0):
+                        reader = accelerator.unwrap_model(model)
+                        local = torch.tensor(reader.history_stats, device=accelerator.device)
+                        counts = accelerator.gather(local[None]).view(-1, 8)
+                        sums = counts.sum(0).tolist()
+                        metrics.update(history_reused=sums[0], history_generated=sums[3]+sums[6],
+                                       history_anchor=sums[7], history_age_max=int(counts[:,2].max()),
+                                       history_age_mean=sums[1]/max(1,sums[0]),
+                                       history_refreshed=sums[3], history_refresh_max=int(counts[:,5].max()),
+                                       history_refresh_mean=sums[4]/max(1,sums[3]))
+                        reader.history_stats = [0] * 8
                     training_logger.log_step(metrics, step=model_logger.num_steps)
 
                     postfix = {
@@ -220,7 +268,7 @@ def launch_training_task(
                             training_logger.log_validation(val_loss, step=model_logger.num_steps)
                             accelerator.print(f"Validation loss at step {model_logger.num_steps}: {val_loss:.6f}")
 
-            if graceful_exit is not None and not interrupted:
+            if graceful_exit is not None and completed_update and not interrupted:
                 graceful_exit.batch = batch_idx + 1
                 interrupted = graceful_exit.sync()
                 if interrupted:
@@ -238,7 +286,7 @@ def launch_training_task(
         epoch_id += 1
     if not interrupted:
         model_logger.on_training_end(accelerator, model, args.save_steps)
-    training_logger.close()
+    training_logger.close("paused" if interrupted else "complete")
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         torch.distributed.destroy_process_group()
 
